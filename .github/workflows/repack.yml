@@ -1,17 +1,52 @@
-name: OpenAPK Cloner
+name: OpenAPK Cloner - Build and Release APK
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (leave blank for automatic tag)"
+        required: false
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  repack:
+  repack-and-release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Find and extract uploaded project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t zips < <(find . -maxdepth 1 -type f -iname '*.zip' -print | sort)
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "Expected exactly one project ZIP in the repository root; found ${#zips[@]}."
+            echo "Upload this complete ZIP to the repository root, then run the workflow again."
+            exit 1
+          fi
+
+          ZIP_FILE="${zips[0]}"
+          echo "Using archive: $ZIP_FILE"
+          mkdir -p "$RUNNER_TEMP/openapk-source"
+          unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/openapk-source"
+
+          SCRIPT_FILE="$(find "$RUNNER_TEMP/openapk-source" -type f -path '*/scripts/repackage.sh' -print -quit)"
+          if [ -z "$SCRIPT_FILE" ]; then
+            echo "Could not find scripts/repackage.sh inside the uploaded ZIP."
+            echo "ZIP contents:"
+            find "$RUNNER_TEMP/openapk-source" -maxdepth 4 -type f -print | sort
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$(dirname "$SCRIPT_FILE")")"
+          echo "Project root found: $PROJECT_DIR"
+          cp -a "$PROJECT_DIR/." "$GITHUB_WORKSPACE/"
+          test -s scripts/repackage.sh
+          test -s input/ChineseThemes-original.apk
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -22,15 +57,16 @@ jobs:
       - name: Install Android build tools and Apktool
         shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y android-sdk-build-tools
           mkdir -p tools
           curl -L --fail --retry 3 \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar \
             -o tools/apktool.jar
-          printf '#!/usr/bin/env bash\\nexec java -jar "%s/tools/apktool.jar" "$@"\\n' "$PWD" > tools/apktool
+          printf '#!/usr/bin/env bash\nexec java -jar "%s/tools/apktool.jar" "$@"\n' "$GITHUB_WORKSPACE" > tools/apktool
           chmod +x tools/apktool
-          echo "$PWD/tools" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/tools" >> "$GITHUB_PATH"
           SDK_BUILD_TOOLS="$(find /usr/lib/android-sdk/build-tools -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           test -n "$SDK_BUILD_TOOLS"
           echo "$SDK_BUILD_TOOLS" >> "$GITHUB_PATH"
@@ -40,14 +76,23 @@ jobs:
             -dname "CN=OpenAPK Test,O=OpenAPK Cloner,C=IN"
 
       - name: Repackage APK
+        shell: bash
         run: bash scripts/repackage.sh
 
-      - name: Upload APK and diagnostics
-        uses: actions/upload-artifact@v4
-        with:
-          name: OpenAPKCloner-output
-          path: |
-            dist/*.apk
-            dist/diagnostics.txt
-          if-no-files-found: error
-          retention-days: 14
+      - name: Create GitHub Release and attach APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="dist/ChineseThemes-com.android.thememanages.apk"
+          test -s "$APK"
+          if [ -n "$REQUESTED_TAG" ]; then
+            TAG="$REQUESTED_TAG"
+          else
+            TAG="openapk-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          fi
+          gh release create "$TAG" "$APK" \
+            --title "OpenAPK Cloner ${TAG}" \
+            --notes "Repackaged Chinese Themes APK. Package target: com.android.thememanages. Signed with a temporary test key. Successful build/signature verification does not guarantee runtime compatibility."
